@@ -4,7 +4,7 @@ name: pr-gate
 # to the default branch, waits for all other workflows on the commit and fails
 # if one of them fails. Repositories need no copy of this file.
 #
-# It has to be re-run after a failed workflow was re-run.
+# It has to be re-run after a failed workflow was re-run or if it times out.
 #
 # Based on https://github.com/openmcp-project/.github/blob/0a2fdf57a0bd214356529c4da46baf385d4360e4/.github/workflows/pr-gate.yml
 
@@ -24,7 +24,7 @@ concurrency:
 jobs:
   pr-gate:
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
@@ -36,12 +36,44 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Latest run per workflow on the commit as a stream of {name, bucket}.
-          runs() {
-              gh run list --commit "$SHA" --limit 100 --json name,status,conclusion,createdAt,databaseId \
-                  --jq '
-                      group_by(.name)
-                      | map(max_by([.createdAt, .databaseId]))
+          headers="$(mktemp)"
+          body="$(mktemp)"
+          trap 'rm -f "$headers" "$body"' EXIT
+
+          # Query /actions/runs directly (1 request instead of `gh run list`'s 3)
+          # and send If-None-Match so unchanged polls return 304 (0 rate-limit cost).
+          url="${GITHUB_API_URL}/repos/${GH_REPO}/actions/runs?head_sha=${SHA}&per_page=100"
+          etag=""
+          interval=15
+          max_interval=60
+          max_polls=30
+
+          sleep 30 # let workflows register their runs first
+
+          for ((poll = 1; poll <= max_polls; poll++)); do
+              curl_args=(
+                  -sS -o "$body" -D "$headers" -w '%{http_code}'
+                  -H "Authorization: Bearer ${GH_TOKEN}"
+                  -H "Accept: application/vnd.github+json"
+                  -H "X-GitHub-Api-Version: 2022-11-28"
+              )
+              if [[ -n "$etag" ]]; then
+                  curl_args+=(-H "If-None-Match: ${etag}")
+              fi
+
+              status="$(curl "${curl_args[@]}" "$url")"
+
+              if [[ "$status" == "304" ]]; then
+                  echo "Poll ${poll}/${max_polls}: unchanged (304), waiting ${interval}s"
+              elif [[ "$status" == "200" ]]; then
+                  new_etag="$(awk 'tolower($1)=="etag:" { gsub(/\r/, "", $2); print $2; exit }' "$headers")"
+                  [[ -n "$new_etag" ]] && etag="$new_etag"
+
+                  # Latest run per workflow on the commit as a stream of {name, bucket}.
+                  runs="$(jq '
+                      .workflow_runs
+                      | group_by(.name)
+                      | map(max_by([.created_at, .id]))
                       | .[]
                       | select(.name != env.SELF_WORKFLOW)
                       | {
@@ -52,25 +84,34 @@ jobs:
                               else "fail"
                               end
                           )
-                      }'
-          }
+                      }' "$body")"
 
-          sleep 30 # let workflows register their runs first
+                  if jq -e 'select(.bucket == "fail")' <<< "$runs" > /dev/null; then
+                      echo Failed workflows:
+                      jq -r 'select(.bucket == "fail") | "  \(.name)"' <<< "$runs"
+                      exit 1
+                  fi
+                  if ! jq -e 'select(.bucket == "pending")' <<< "$runs" > /dev/null; then
+                      echo All workflows passed
+                      exit 0
+                  fi
 
-          while true; do
-              runs="$(runs)"
-              if jq -e 'select(.bucket == "fail")' <<< "$runs" > /dev/null; then
-                  echo Failed workflows:
-                  jq -r 'select(.bucket == "fail") | "  \(.name)"' <<< "$runs"
-                  exit 1
-              fi
-              if jq -e 'select(.bucket == "pending")' <<< "$runs" > /dev/null; then
-                  echo Waiting for:
+                  echo "Poll ${poll}/${max_polls}: waiting ${interval}s for:"
                   jq -r 'select(.bucket == "pending") | "  \(.name)"' <<< "$runs"
-                  sleep 5
-                  continue
+              else
+                  echo "Poll ${poll}/${max_polls}: GitHub API returned HTTP ${status}"
+                  cat "$body"
+                  if [[ "$status" == "403" || "$status" == "429" ]]; then
+                      echo "Rate limited; re-run pr-gate once quota resets."
+                      exit 1
+                  fi
               fi
-              break
+
+              if ((poll < max_polls)); then
+                  sleep "$interval"
+                  interval=$((interval * 2 > max_interval ? max_interval : interval * 2)) # 15s -> 30s -> 60s
+              fi
           done
 
-          echo All workflows passed
+          echo "Timed out after ${max_polls} polls; re-run pr-gate once pending workflows finish."
+          exit 1
